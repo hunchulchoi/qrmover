@@ -4,11 +4,15 @@
   "description": "Transfer files from PC to phone via animated QR codes",
   "scripts": {
     "build": "node build.js",
-    "test": "node test/core.test.js"
+    "test": "node test/core.test.js",
+    "start": "node server.js"
   },
   "type": "commonjs",
   "devDependencies": {
     "jsqr": "^1.4.0",
     "qrcode-generator": "^1.5.2"
+  },
+  "dependencies": {
+    "minio": "^8.0.7"
   }
 }

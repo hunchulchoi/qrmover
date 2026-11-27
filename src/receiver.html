@@ -26,6 +26,8 @@
   .btns button, .btns a { flex: 1; font-size: 16px; padding: 12px; border-radius: 8px; border: 0; background: #22c55e; color: #052e16; text-align: center; text-decoration: none; font-weight: 600; }
   .btns .secondary { background: #374151; color: #f9fafb; }
   .err { color: #fca5a5; }
+  #up { font-size: 14px; margin-bottom: 10px; color: #d1d5db; word-break: break-all; }
+  #up.ok { color: #86efac; }
 </style>
 </head>
 <body>
@@ -40,9 +42,11 @@
   <div id="stats">PC에서 송신 페이지를 열고 QR을 네모 안에 맞추세요.</div>
   <div id="done">
     <div class="name" id="dname"></div>
+    <div id="up" hidden></div>
     <div class="btns">
       <a id="dl" download>저장</a>
       <button id="share" class="secondary" hidden>공유/파일에 저장</button>
+      <button id="reup" class="secondary" hidden>MinIO 다시 저장</button>
       <button id="again" class="secondary">다음 파일</button>
     </div>
   </div>
@@ -63,6 +67,46 @@
   var wctx = work.getContext('2d', { willReadFrequently: true });
   var detector = null;
   var st = { dec: null, scans: 0, hits: 0, t0: 0, finished: false, running: false, lastHit: 0, fileUrl: null, file: null };
+  var server = null; // set when served by server.js with MinIO upload enabled
+
+  fetch('api/config', { cache: 'no-store' }).then(function (r) {
+    return r.ok ? r.json() : null;
+  }).then(function (c) { if (c && c.upload) server = c; }).catch(function () {});
+
+  function setUp(text, ok) {
+    var el = $('up');
+    el.hidden = false;
+    el.textContent = text;
+    el.className = ok ? 'ok' : '';
+  }
+
+  function upload(file) {
+    if (!server) return;
+    $('reup').hidden = true;
+    if (file.size > server.maxBytes) return setUp('MinIO: 파일이 너무 큼 (최대 ' + fmtBytes(server.maxBytes) + ')');
+    var token = localStorage.getItem('qrmover.token') || '';
+    if (server.tokenRequired && !token) {
+      token = prompt('업로드 토큰을 입력하세요 (이 기기에 저장됩니다)') || '';
+      if (!token) { setUp('MinIO: 토큰 없음 - 저장 안 함'); $('reup').hidden = false; return; }
+      localStorage.setItem('qrmover.token', token);
+    }
+    setUp('MinIO에 저장 중...');
+    fetch('api/upload?name=' + encodeURIComponent(file.name), {
+      method: 'PUT',
+      headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Upload-Token': token },
+      body: file
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, j: j }; });
+    }).then(function (res) {
+      if (res.status === 200) return setUp('MinIO 저장됨: ' + res.j.bucket + '/' + res.j.key, true);
+      if (res.status === 401) localStorage.removeItem('qrmover.token');
+      setUp('MinIO 저장 실패: ' + (res.j.error || res.status));
+      $('reup').hidden = false;
+    }).catch(function (e) {
+      setUp('MinIO 저장 실패: ' + e.message);
+      $('reup').hidden = false;
+    });
+  }
 
   function fmtBytes(n) {
     if (n < 1024) return n + ' B';
@@ -201,6 +245,8 @@
       $('dl').download = meta.n;
       $('share').hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
       $('done').style.display = 'block';
+      $('up').hidden = true;
+      upload(file);
     }).catch(function (e) { fail('압축 해제 실패: ' + e.message); });
   }
 
@@ -222,6 +268,7 @@
   $('share').onclick = function () {
     navigator.share({ files: [st.file], title: st.file.name }).catch(function () {});
   };
+  $('reup').onclick = function () { upload(st.file); };
   $('again').onclick = function () {
     st.dec = null; st.finished = false;
     $('done').style.display = 'none';

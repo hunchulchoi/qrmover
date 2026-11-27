@@ -30,6 +30,21 @@ function run(size, chunk, loss) {
   assert.deepStrictEqual(Buffer.from(dec.blob()), Buffer.from(blob));
   return { K: enc.K, sent, recv, overhead: (recv / enc.K).toFixed(2) };
 }
+// small K with heavy loss: systematic packets may all be missed (regression)
+for (let i = 0; i < 300; i++) run(599, 600, 0.6);
+for (let i = 0; i < 100; i++) run(3000, 600, 0.6);
+for (let i = 0; i < 20; i++) run(100000, 600, 0.6); // K=167, sparse path
+// late join: receiver misses the whole systematic pass
+function lateJoin(size, chunk) {
+  const blob = QM.buildBlob({ n: 'x' }, crypto.randomBytes(size));
+  const enc = new QM.Encoder(blob, chunk, 7);
+  const dec = new QM.Decoder(7, blob.length, chunk);
+  let n = 0;
+  for (let seed = enc.K; !dec.done(); seed++) { dec.add(QM.parsePacket(enc.packet(seed))); n++; }
+  assert.deepStrictEqual(Buffer.from(dec.blob()), Buffer.from(blob));
+  return (n / enc.K).toFixed(2);
+}
+console.log('late join overhead K=10:', lateJoin(6000, 600), ' K=100:', lateJoin(60000, 600), ' K=500:', lateJoin(300000, 600));
 for (const [s, c, l] of [[1, 600, 0], [599, 600, 0.3], [10000, 600, 0], [10000, 600, 0.3], [200000, 600, 0.5], [1000000, 800, 0.3]]) {
   console.log(`size=${s} chunk=${c} loss=${l}`, run(s, c, l));
 }

@@ -1,12 +1,12 @@
 /*
- * QR Mover core: packet format, base45, CRC32, LT fountain code.
+ * QR Mover core: packet format, base45, CRC32, random linear fountain code.
  * Shared by sender.html and receiver.html (inlined at build time).
  *
  * Blob   = [u16 metaLen][meta JSON utf8][payload (gzip or raw)]
  * Packet = [0x51 'Q'][u8 ver][u32 fileId][u32 blobLen][u16 chunkSize][u32 seed][chunk bytes]
  *          -> base45 text -> QR alphanumeric mode
  * seed < K  : systematic packet, carries source block #seed
- * seed >= K : LT packet, XOR of blocks chosen by robust-soliton(seed)
+ * seed >= K : coded packet, XOR of random blocks chosen by PRNG(seed) (dense if K<=128, else 48-79 blocks)
  */
 (function (root) {
   'use strict';
@@ -76,6 +76,14 @@
   }
 
   // ---------- PRNG (mulberry32) ----------
+  // mulberry32 states advance by a constant, so seeds must be mixed non-linearly first,
+  // otherwise two packet seeds can walk overlapping state sequences (correlated rows).
+  function fmix32(h) {
+    h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b);
+    h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35);
+    h ^= h >>> 16;
+    return h >>> 0;
+  }
   function rng(seed) {
     var a = seed >>> 0;
     return function () {
@@ -87,41 +95,24 @@
     };
   }
 
-  // ---------- robust soliton distribution ----------
-  var cdfCache = {};
-  function solitonCdf(K) {
-    if (cdfCache[K]) return cdfCache[K];
-    var c = 0.1, delta = 0.05;
-    var S = c * Math.log(K / delta) * Math.sqrt(K);
-    var spike = Math.max(1, Math.min(K, Math.round(K / S)));
-    var p = new Float64Array(K + 1);
-    var sum = 0;
-    for (var d = 1; d <= K; d++) {
-      var rho = d === 1 ? 1 / K : 1 / (d * (d - 1));
-      var tau = 0;
-      if (d < spike) tau = S / (K * d);
-      else if (d === spike) tau = S * Math.log(S / delta) / K;
-      p[d] = rho + Math.max(0, tau);
-      sum += p[d];
-    }
-    var cdf = new Float64Array(K + 1);
-    var acc = 0;
-    for (var d2 = 1; d2 <= K; d2++) { acc += p[d2] / sum; cdf[d2] = acc; }
-    cdf[K] = 1;
-    cdfCache[K] = cdf;
-    return cdf;
-  }
+  var DENSE_K = 128;
+  var SPARSE_W_MIN = 48, SPARSE_W_SPAN = 32;
 
   // Source block indices covered by packet `seed` (K = number of blocks).
   function packetIndices(seed, K) {
     if (seed < K) return [seed];
-    var r = rng(seed * 2654435761 + K);
-    var cdf = solitonCdf(K);
-    var u = r(), d = 1;
-    var lo = 1, hi = K;
-    while (lo < hi) { var mid = (lo + hi) >> 1; if (cdf[mid] < u) lo = mid + 1; else hi = mid; }
-    d = lo;
-    if (d < 2 && K > 1) d = 2; // degree-1 already covered by systematic packets
+    var r = rng(fmix32(fmix32(seed) ^ Math.imul(K, 0x9e3779b1)));
+    if (K <= DENSE_K) {
+      // Small K: LT degrees are poor (most packets cover the same blocks). A dense random
+      // combination (each block with p=1/2) decodes with ~2 packets over the minimum.
+      var dense = [];
+      while (!dense.length) for (var b = 0; b < K; b++) if (r() < 0.5) dense.push(b);
+      return dense;
+    }
+    // Large K: fixed-weight random rows. Unlike LT's low-degree rows, these rarely land
+    // entirely on blocks the receiver already has, so almost every packet adds rank.
+    // Weight must vary in parity: all-even rows can never exceed rank K-1.
+    var d = SPARSE_W_MIN + Math.floor(r() * SPARSE_W_SPAN);
     var picked = [];
     if (d * 2 <= K) {
       var set = {};
@@ -142,7 +133,14 @@
   }
 
   function xorInto(dst, src) {
-    for (var i = 0; i < dst.length; i++) dst[i] ^= src[i];
+    var n = dst.length;
+    if (!((dst.byteOffset | src.byteOffset | n) & 3)) {
+      var d32 = new Uint32Array(dst.buffer, dst.byteOffset, n >>> 2);
+      var s32 = new Uint32Array(src.buffer, src.byteOffset, n >>> 2);
+      for (var w = 0; w < d32.length; w++) d32[w] ^= s32[w];
+      return;
+    }
+    for (var i = 0; i < n; i++) dst[i] ^= src[i];
   }
 
   // ---------- blob ----------
@@ -209,71 +207,80 @@
     };
   }
 
-  // ---------- decoder (peeling / belief propagation) ----------
+  // ---------- decoder (incremental GF(2) Gaussian elimination) ----------
+  // Each packet is an equation: XOR of some source blocks = data. Rows are kept in
+  // echelon form keyed by their lowest unknown block, so decoding succeeds as soon as
+  // the received equations have full rank K (optimal; peeling can get stuck earlier).
   function Decoder(fileId, blobLen, chunkSize) {
     this.fileId = fileId;
     this.blobLen = blobLen;
     this.chunkSize = chunkSize;
     this.K = Math.max(1, Math.ceil(blobLen / chunkSize));
-    this.blocks = new Array(this.K);
-    this.known = 0;
-    this.waiting = new Array(this.K);
+    this.words = (this.K + 31) >>> 5;
+    this.pivots = new Array(this.K); // pivots[c] = { bits: Uint32Array, data: Uint8Array }, lowest bit = c
+    this.known = 0;                  // rank so far
     this.seen = {};
     this.received = 0;
+    this.result = null;
+  }
+
+  function lowestBit(bits, fromWord) {
+    for (var w = fromWord; w < bits.length; w++) {
+      var v = bits[w];
+      if (v) return (w << 5) + (31 - Math.clz32(v & -v));
+    }
+    return -1;
   }
 
   Decoder.prototype.add = function (p) {
     if (this.seen[p.seed]) return false;
     this.seen[p.seed] = 1;
     this.received++;
-    if (this.known === this.K) return false;
+    if (this.result) return false;
+    var bits = new Uint32Array(this.words);
     var idx = packetIndices(p.seed, this.K);
+    for (var i = 0; i < idx.length; i++) bits[idx[i] >>> 5] ^= 1 << (idx[i] & 31);
     var data = p.data;
-    var rem = [];
-    for (var i = 0; i < idx.length; i++) {
-      var b = this.blocks[idx[i]];
-      if (b) xorInto(data, b); else rem.push(idx[i]);
-    }
-    if (rem.length === 0) return false;
-    if (rem.length === 1) { this._resolve(rem[0], data); return true; }
-    var node = { rem: {}, n: rem.length, data: data };
-    for (var j = 0; j < rem.length; j++) {
-      node.rem[rem[j]] = 1;
-      (this.waiting[rem[j]] || (this.waiting[rem[j]] = [])).push(node);
-    }
-    return true;
-  };
-
-  Decoder.prototype._resolve = function (i0, d0) {
-    var stack = [[i0, d0]];
-    while (stack.length) {
-      var top = stack.pop(), i = top[0], data = top[1];
-      if (this.blocks[i]) continue;
-      this.blocks[i] = data;
-      this.known++;
-      var w = this.waiting[i];
-      this.waiting[i] = null;
-      if (!w) continue;
-      for (var k = 0; k < w.length; k++) {
-        var node = w[k];
-        if (node.n <= 0 || !node.rem[i]) continue;
-        xorInto(node.data, data);
-        delete node.rem[i];
-        node.n--;
-        if (node.n === 1) {
-          var j = +Object.keys(node.rem)[0];
-          node.n = 0;
-          if (!this.blocks[j]) stack.push([j, node.data]);
-        }
+    var c = lowestBit(bits, 0);
+    while (c >= 0) {
+      var piv = this.pivots[c];
+      if (!piv) {
+        this.pivots[c] = { bits: bits, data: data };
+        this.known++;
+        if (this.known === this.K) this._solve();
+        return true;
       }
+      var pb = piv.bits;
+      for (var w = c >>> 5; w < bits.length; w++) bits[w] ^= pb[w];
+      xorInto(data, piv.data);
+      c = lowestBit(bits, c >>> 5);
     }
+    return false; // linearly dependent, no new information
   };
 
-  Decoder.prototype.done = function () { return this.known === this.K; };
+  // Back-substitution from the last block down.
+  Decoder.prototype._solve = function () {
+    var K = this.K, blocks = new Array(K);
+    for (var c = K - 1; c >= 0; c--) {
+      var piv = this.pivots[c], bits = piv.bits, data = piv.data;
+      bits[c >>> 5] &= ~(1 << (c & 31));
+      var j = lowestBit(bits, c >>> 5);
+      while (j >= 0) {
+        xorInto(data, blocks[j]);
+        bits[j >>> 5] &= ~(1 << (j & 31));
+        j = lowestBit(bits, j >>> 5);
+      }
+      blocks[c] = data;
+    }
+    this.result = blocks;
+    this.pivots = null;
+  };
+
+  Decoder.prototype.done = function () { return !!this.result; };
 
   Decoder.prototype.blob = function () {
     var out = new Uint8Array(this.K * this.chunkSize);
-    for (var i = 0; i < this.K; i++) out.set(this.blocks[i], i * this.chunkSize);
+    for (var i = 0; i < this.K; i++) out.set(this.result[i], i * this.chunkSize);
     return out.subarray(0, this.blobLen);
   };
 

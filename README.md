@@ -10,11 +10,27 @@ PC 화면에 파일을 QR 애니메이션으로 띄우고, 폰 카메라로 읽�
 
 ## 수신 페이지 호스팅
 
-브라우저 카메라는 HTTPS 에서만 허용되므로 `receiver.html` 한 파일을 정적 호스팅에 올린다.
-서버 로직 없음, 데이터는 서버를 거치지 않는다.
+브라우저 카메라는 HTTPS 에서만 허용된다. 두 가지 방식:
 
-- GitHub Pages / Cloudflare Pages / Netlify Drop 등에 `dist/receiver.html` 업로드
-- 한 번 열어두면 이후 오프라인에서도 캐시된 페이지로 동작 가능 (브라우저 캐시 의존)
+### A. 서버 + MinIO 자동 저장 (`server.js`)
+
+수신 완료 시 파일을 MinIO 버킷에 자동 업로드. MinIO 키는 서버에만 있고 폰은 서버로만 통신.
+
+```
+cp .env.example .env   # MinIO 접속 정보 + UPLOAD_TOKEN 설정
+npm install && npm start
+```
+
+- `GET /` 수신 페이지, `GET /sender.html` 송신 페이지
+- `PUT /api/upload?name=<파일명>` (헤더 `X-Upload-Token`) → `<bucket>/[UPLOAD_PREFIX/]YYYY-MM-DD/HHmmss-rand-<파일명>`
+- 폰은 처음 한 번 토큰 입력 → 기기에 저장. 틀리면 다시 물어봄
+- HTTPS 는 앞단(Cloudflare Tunnel, 리버스 프록시)에서 처리. `docker build -t qrmover .`
+- **`UPLOAD_TOKEN` 을 비우면 누구나 업로드 가능** — 공개 배포 시 반드시 설정
+
+### B. 정적 호스팅만 (저장은 폰에)
+
+`dist/receiver.html` 한 파일을 GitHub Pages / Cloudflare Pages 등에 업로드.
+`api/config` 가 없으면 업로드 기능은 자동으로 꺼지고 폰 저장만 한다.
 
 ## 속도 / 설정
 
@@ -29,8 +45,10 @@ PC 화면에 파일을 QR 애니메이션으로 띄우고, 폰 카메라로 읽�
 ## 동작 원리
 
 - 파일 → gzip (효과 있을 때만) → `[meta JSON][payload]` blob → 700B 블록 K개
-- 처음 K장은 원본 블록, 이후 LT fountain code 조합 블록을 무한 생성
-  → 어느 프레임을 놓쳐도 약 1.1~1.3K 장만 받으면 복원
+- 처음 K장은 원본 블록, 이후 랜덤 XOR 조합 블록을 무한 생성 (random linear fountain code)
+  - K ≤ 128: 블록마다 1/2 확률 포함, K > 128: 48~79개 블록 조합
+- 수신은 GF(2) 가우스 소거 → 놓친 프레임과 무관하게 약 K~K+2 장만 받으면 복원
+  (도중 합류해 원본 블록을 전부 놓쳐도 동일)
 - 패킷 = 16B 헤더(fileId, 길이, seed) + 블록 → base45 → QR 영숫자 모드 (바이트 모드 대비 오버헤드 3%, 모든 스캐너에서 손실 없음)
 - 수신: Android Chrome 은 네이티브 `BarcodeDetector`, 그 외(iOS) jsQR. 완료 후 CRC32 검증
 
@@ -40,6 +58,7 @@ PC 화면에 파일을 QR 애니메이션으로 띄우고, 폰 카메라로 읽�
 npm install
 npm test       # base45 / fountain / QR 왕복 테스트
 npm run build  # src/ → dist/ (라이브러리 인라인, 단일 HTML)
+npm start      # server.js (.env 로드)
 ```
 
 참고: qrcode-generator 의 QR 버전 23 출력은 jsQR 로 디코드되지 않아 `makeQR` 에서 건너뛴다.
