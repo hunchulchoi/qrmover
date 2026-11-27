@@ -1,0 +1,14 @@
+{
+  "name": "qrmover",
+  "version": "1.0.0",
+  "description": "Transfer files from PC to phone via animated QR codes",
+  "scripts": {
+    "build": "node build.js",
+    "test": "node test/core.test.js"
+  },
+  "type": "commonjs",
+  "devDependencies": {
+    "jsqr": "^1.4.0",
+    "qrcode-generator": "^1.5.2"
+  }
+}

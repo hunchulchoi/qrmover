@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111827">
+<title>QR Mover - 수신</title>
+<style>
+  :root { font-family: system-ui, -apple-system, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #111827; color: #f9fafb; min-height: 100vh; display: flex; flex-direction: column; }
+  header { padding: 14px 16px 8px; }
+  h1 { font-size: 18px; margin: 0; }
+  #wrap { position: relative; flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; background: #000; min-height: 50vh; }
+  video { width: 100%; height: 100%; object-fit: cover; position: absolute; inset: 0; }
+  #guide { position: absolute; width: 80vmin; height: 80vmin; border: 2px solid rgba(255,255,255,.5); border-radius: 12px; pointer-events: none; transition: border-color .1s; }
+  #guide.hit { border-color: #22c55e; }
+  #start { position: relative; z-index: 2; font-size: 18px; padding: 14px 26px; border-radius: 10px; border: 0; background: #2563eb; color: #fff; }
+  #panel { padding: 14px 16px calc(16px + env(safe-area-inset-bottom)); background: #1f2937; }
+  #bar { height: 14px; background: #374151; border-radius: 7px; overflow: hidden; }
+  #fill { height: 100%; width: 0; background: #22c55e; transition: width .15s; }
+  #stats { font-size: 14px; margin-top: 8px; line-height: 1.6; color: #d1d5db; }
+  #done { display: none; margin-top: 12px; }
+  #done .name { font-weight: 600; word-break: break-all; margin-bottom: 10px; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btns button, .btns a { flex: 1; font-size: 16px; padding: 12px; border-radius: 8px; border: 0; background: #22c55e; color: #052e16; text-align: center; text-decoration: none; font-weight: 600; }
+  .btns .secondary { background: #374151; color: #f9fafb; }
+  .err { color: #fca5a5; }
+</style>
+</head>
+<body>
+<header><h1>QR Mover 수신</h1></header>
+<div id="wrap">
+  <video id="video" playsinline muted></video>
+  <div id="guide"></div>
+  <button id="start">카메라 시작</button>
+</div>
+<div id="panel">
+  <div id="bar"><div id="fill"></div></div>
+  <div id="stats">PC에서 송신 페이지를 열고 QR을 네모 안에 맞추세요.</div>
+  <div id="done">
+    <div class="name" id="dname"></div>
+    <div class="btns">
+      <a id="dl" download>저장</a>
+      <button id="share" class="secondary" hidden>공유/파일에 저장</button>
+      <button id="again" class="secondary">다음 파일</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/*@inline node_modules/jsqr/dist/jsQR.js*/
+</script>
+<script>
+/*@inline src/core.js*/
+</script>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var video = $('video');
+  var work = document.createElement('canvas');
+  var wctx = work.getContext('2d', { willReadFrequently: true });
+  var detector = null;
+  var st = { dec: null, scans: 0, hits: 0, t0: 0, finished: false, running: false, lastHit: 0, fileUrl: null, file: null };
+
+  function fmtBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+
+  function setStats(html, isErr) {
+    $('stats').innerHTML = isErr ? '<span class="err">' + html + '</span>' : html;
+  }
+
+  function start() {
+    if (!window.isSecureContext) {
+      setStats('카메라는 HTTPS 에서만 동작합니다. 이 페이지를 https:// 주소로 열어주세요.', true);
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStats('이 브라우저는 카메라 접근을 지원하지 않습니다.', true);
+      return;
+    }
+    $('start').disabled = true;
+    navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    }).then(function (stream) {
+      video.srcObject = stream;
+      var track = stream.getVideoTracks()[0];
+      try {
+        var caps = track.getCapabilities ? track.getCapabilities() : {};
+        if (caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) {
+          track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+        }
+      } catch (e) { /* optional */ }
+      return video.play();
+    }).then(function () {
+      $('start').style.display = 'none';
+      return initDetector();
+    }).then(function () {
+      st.running = true;
+      loop();
+    }).catch(function (e) {
+      $('start').disabled = false;
+      setStats('카메라 오류: ' + e.message, true);
+    });
+  }
+
+  // Native BarcodeDetector (Android Chrome) is much faster; fall back to jsQR (iOS etc).
+  function initDetector() {
+    if (!('BarcodeDetector' in window)) return Promise.resolve();
+    return BarcodeDetector.getSupportedFormats().then(function (f) {
+      if (f.indexOf('qr_code') >= 0) detector = new BarcodeDetector({ formats: ['qr_code'] });
+    }).catch(function () {});
+  }
+
+  function scanJsQR() {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw) return null;
+    var side = Math.min(vw, vh);                 // center square crop
+    var out = Math.min(side, 1080);
+    if (work.width !== out) { work.width = out; work.height = out; }
+    wctx.drawImage(video, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, out, out);
+    var img = wctx.getImageData(0, 0, out, out);
+    var r = jsQR(img.data, out, out, { inversionAttempts: 'dontInvert' });
+    return r ? r.data : null;
+  }
+
+  function loop() {
+    if (!st.running) return;
+    var p;
+    if (detector) {
+      p = detector.detect(video).then(function (codes) {
+        return codes.length ? codes.map(function (c) { return c.rawValue; }) : [];
+      }).catch(function () { detector = null; return []; });
+    } else {
+      var t = scanJsQR();
+      p = Promise.resolve(t ? [t] : []);
+    }
+    p.then(function (texts) {
+      st.scans++;
+      texts.forEach(handle);
+      $('guide').classList.toggle('hit', Date.now() - st.lastHit < 150);
+      if (st.running) requestAnimationFrame(loop);
+    });
+  }
+
+  function handle(text) {
+    if (st.finished || !text) return;
+    var pkt;
+    try { pkt = QM.parsePacket(text); } catch (e) { return; }
+    if (!pkt) return;
+    st.lastHit = Date.now();
+    if (!st.dec || st.dec.fileId !== pkt.fileId || st.dec.chunkSize !== pkt.chunkSize) {
+      st.dec = new QM.Decoder(pkt.fileId, pkt.blobLen, pkt.chunkSize);
+      st.t0 = Date.now();
+    }
+    st.dec.add(pkt);
+    render();
+    if (st.dec.done()) finish();
+  }
+
+  function render() {
+    var d = st.dec;
+    var pct = d.known / d.K * 100;
+    $('fill').style.width = pct.toFixed(1) + '%';
+    var sec = (Date.now() - st.t0) / 1000;
+    var rate = sec > 0 ? d.received / sec : 0;
+    setStats(
+      '복원 <b>' + d.known + '</b> / ' + d.K + ' 조각 (' + pct.toFixed(0) + '%)<br>' +
+      '받은 QR ' + d.received + '장 · ' + rate.toFixed(1) + '장/초 · ' + fmtBytes(d.blobLen) + ' · ' +
+      (detector ? '네이티브 스캐너' : 'jsQR')
+    );
+  }
+
+  function finish() {
+    st.finished = true;
+    st.running = false;
+    var blob = st.dec.blob();
+    var parsed;
+    try { parsed = QM.parseBlob(blob); } catch (e) { return fail('메타데이터 손상: ' + e.message); }
+    var meta = parsed.meta;
+    var p = meta.z ? QM.gunzip(parsed.payload) : Promise.resolve(parsed.payload);
+    p.then(function (raw) {
+      if (raw.length !== meta.s) return fail('크기 불일치 (' + raw.length + ' != ' + meta.s + ')');
+      if (QM.crc32(raw) !== meta.c) return fail('CRC 불일치 - 파일 손상');
+      stopCamera();
+      var type = meta.t || 'application/octet-stream';
+      var file = new File([raw], meta.n, { type: type });
+      st.file = file;
+      if (st.fileUrl) URL.revokeObjectURL(st.fileUrl);
+      st.fileUrl = URL.createObjectURL(file);
+      var sec = ((Date.now() - st.t0) / 1000).toFixed(1);
+      $('fill').style.width = '100%';
+      setStats('완료 · ' + fmtBytes(raw.length) + ' · ' + sec + '초 · QR ' + st.dec.received + '장 수신 · CRC 확인됨');
+      $('dname').textContent = meta.n;
+      $('dl').href = st.fileUrl;
+      $('dl').download = meta.n;
+      $('share').hidden = !(navigator.canShare && navigator.canShare({ files: [file] }));
+      $('done').style.display = 'block';
+    }).catch(function (e) { fail('압축 해제 실패: ' + e.message); });
+  }
+
+  function fail(msg) {
+    setStats(msg + ' — 다시 스캔합니다.', true);
+    st.dec = null;
+    st.finished = false;
+    st.running = true;
+    loop();
+  }
+
+  function stopCamera() {
+    var s = video.srcObject;
+    if (s) s.getTracks().forEach(function (t) { t.stop(); });
+    video.srcObject = null;
+  }
+
+  $('start').onclick = start;
+  $('share').onclick = function () {
+    navigator.share({ files: [st.file], title: st.file.name }).catch(function () {});
+  };
+  $('again').onclick = function () {
+    st.dec = null; st.finished = false;
+    $('done').style.display = 'none';
+    $('fill').style.width = '0';
+    setStats('다음 파일을 기다리는 중...');
+    $('start').style.display = '';
+    $('start').disabled = false;
+    start();
+  };
+})();
+</script>
+</body>
+</html>

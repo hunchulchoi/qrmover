@@ -1,0 +1,60 @@
+const assert = require('assert');
+const QM = require('../src/core.js');
+const qrcode = require('qrcode-generator');
+const jsQR = require('jsqr');
+const crypto = require('crypto');
+
+// base45
+for (let n = 0; n < 50; n++) {
+  const b = crypto.randomBytes(n);
+  assert.deepStrictEqual(Buffer.from(QM.b45decode(QM.b45encode(b))), b);
+}
+assert.strictEqual(QM.b45encode(Buffer.from('AB')), 'BB8'); // RFC 9285 example
+assert.strictEqual(QM.crc32(Buffer.from('123456789')), 0xcbf43926);
+
+// fountain with loss
+function run(size, chunk, loss) {
+  const blob = QM.buildBlob({ n: 'x.bin', s: size }, crypto.randomBytes(size));
+  const enc = new QM.Encoder(blob, chunk, 1234);
+  let dec = null, sent = 0, recv = 0;
+  for (let seed = 0; seed < enc.K * 20; seed++) {
+    sent++;
+    if (Math.random() < loss) continue;
+    const p = QM.parsePacket(enc.packet(seed));
+    if (!dec) dec = new QM.Decoder(p.fileId, p.blobLen, p.chunkSize);
+    recv++;
+    dec.add(p);
+    if (dec.done()) break;
+  }
+  assert(dec.done(), 'not decoded');
+  assert.deepStrictEqual(Buffer.from(dec.blob()), Buffer.from(blob));
+  return { K: enc.K, sent, recv, overhead: (recv / enc.K).toFixed(2) };
+}
+for (const [s, c, l] of [[1, 600, 0], [599, 600, 0.3], [10000, 600, 0], [10000, 600, 0.3], [200000, 600, 0.5], [1000000, 800, 0.3]]) {
+  console.log(`size=${s} chunk=${c} loss=${l}`, run(s, c, l));
+}
+
+// real QR roundtrip: render module matrix to RGBA, decode with jsQR
+function qrRoundtrip(text, scale) {
+  const qr = QM.makeQR(qrcode, text, 'L');
+  const n = qr.getModuleCount(), q = 4, W = (n + 2 * q) * scale;
+  const px = new Uint8ClampedArray(W * W * 4).fill(255);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (qr.isDark(y, x))
+    for (let dy = 0; dy < scale; dy++) for (let dx = 0; dx < scale; dx++) {
+      const o = (((y + q) * scale + dy) * W + (x + q) * scale + dx) * 4;
+      px[o] = px[o + 1] = px[o + 2] = 0;
+    }
+  const r = jsQR(px, W, W);
+  return { version: (n - 17) / 4, data: r && r.data };
+}
+const blob = QM.buildBlob({ n: '한글.txt', s: 3000 }, crypto.randomBytes(3000));
+for (const chunk of [300, 600, 800, 1000, 1200, 1500, 2000]) {
+  const enc = new QM.Encoder(blob, chunk, 99);
+  const text = enc.packet(enc.K + 3);
+  const r = qrRoundtrip(text, 4);
+  assert.strictEqual(r.data, text);
+  const p = QM.parsePacket(r.data);
+  assert.strictEqual(p.seed, enc.K + 3);
+  console.log(`chunk=${chunk} -> QR version ${r.version}, ${text.length} chars, jsQR ok`);
+}
+console.log('ALL OK');

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QR Mover - 송신</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, "Malgun Gothic", sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f3f4f6; color: #111; display: flex; height: 100vh; }
+  aside { width: 320px; padding: 20px; background: #fff; border-right: 1px solid #ddd; overflow-y: auto; flex-shrink: 0; }
+  main { flex: 1; display: flex; align-items: center; justify-content: center; background: #fff; position: relative; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  label { display: block; font-size: 13px; color: #444; margin: 14px 0 4px; }
+  select, input[type=range] { width: 100%; }
+  select { padding: 6px; font-size: 14px; }
+  #drop { border: 2px dashed #bbb; border-radius: 8px; padding: 22px 10px; text-align: center; cursor: pointer; font-size: 14px; color: #555; }
+  #drop.over { border-color: #2563eb; background: #eff6ff; }
+  button { font-size: 15px; padding: 9px 14px; border-radius: 6px; border: 1px solid #2563eb; background: #2563eb; color: #fff; cursor: pointer; }
+  button.secondary { background: #fff; color: #2563eb; }
+  button:disabled { opacity: .4; cursor: default; }
+  .row { display: flex; gap: 8px; margin-top: 16px; }
+  .row button { flex: 1; }
+  #info { margin-top: 16px; font-size: 13px; line-height: 1.7; color: #333; word-break: break-all; }
+  #info b { color: #000; }
+  #qr { image-rendering: pixelated; image-rendering: crisp-edges; display: none; }
+  #placeholder { color: #999; font-size: 15px; text-align: center; line-height: 1.8; }
+  #frame { position: absolute; bottom: 10px; right: 14px; font: 12px monospace; color: #888; }
+  .hint { font-size: 12px; color: #777; margin-top: 4px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>QR Mover 송신</h1>
+  <div id="drop">파일을 끌어다 놓거나 클릭해서 선택하세요</div>
+  <input type="file" id="file" hidden>
+
+  <label for="chunk">QR 1장당 데이터량</label>
+  <select id="chunk">
+    <option value="300">300 B (QR v12, 가장 잘 읽힘)</option>
+    <option value="500">500 B (QR v15)</option>
+    <option value="700" selected>700 B (QR v19, 추천)</option>
+    <option value="900">900 B (QR v22)</option>
+    <option value="1200">1200 B (QR v25, 좋은 카메라)</option>
+    <option value="1600">1600 B (QR v30, 실험용)</option>
+  </select>
+  <div class="hint">폰이 잘 못 읽으면 줄이세요. 잘 읽히면 키울수록 빨라집니다.</div>
+
+  <label for="fps">속도: <span id="fpsv"></span> 장/초</label>
+  <input type="range" id="fps" min="2" max="20" value="8">
+
+  <label for="ecc">오류 정정</label>
+  <select id="ecc">
+    <option value="L" selected>L (용량 최대)</option>
+    <option value="M">M (화면 반사, 모아레가 심할 때)</option>
+  </select>
+
+  <div class="row">
+    <button id="play" disabled>재생</button>
+    <button id="restart" class="secondary" disabled>처음부터</button>
+  </div>
+  <div id="info"></div>
+</aside>
+<main>
+  <div id="placeholder">파일을 선택하면 여기에 QR이 재생됩니다.<br>폰에서 수신 페이지를 열고 화면을 비추세요.</div>
+  <canvas id="qr"></canvas>
+  <div id="frame"></div>
+</main>
+
+<script>
+/*@inline node_modules/qrcode-generator/qrcode.js*/
+</script>
+<script>
+/*@inline src/core.js*/
+</script>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var canvas = $('qr'), ctx = canvas.getContext('2d');
+  var state = { file: null, blob: null, enc: null, seed: 0, playing: false, timer: null, meta: null };
+
+  function fmtBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    return (n / 1048576).toFixed(2) + ' MB';
+  }
+  function fmtTime(s) {
+    s = Math.ceil(s);
+    return s < 60 ? s + '초' : Math.floor(s / 60) + '분 ' + (s % 60) + '초';
+  }
+
+  function updateInfo() {
+    var fps = +$('fps').value;
+    $('fpsv').textContent = fps;
+    if (!state.enc) { $('info').innerHTML = ''; return; }
+    var K = state.enc.K, m = state.meta;
+    $('info').innerHTML =
+      '파일: <b>' + escapeHtml(m.n) + '</b><br>' +
+      '원본: ' + fmtBytes(m.s) + (m.z ? ' → 압축 ' + fmtBytes(state.payloadLen) : ' (압축 효과 없음, 원본 전송)') + '<br>' +
+      'QR 장수: <b>' + K + '</b>장 (조각) / ID ' + state.enc.fileId.toString(16) + '<br>' +
+      '예상 시간: 최소 ' + fmtTime(K / fps) + ', 보통 ' + fmtTime(K * 1.4 / fps) + '<br>' +
+      '<span class="hint">처음 ' + K + '장은 원본 조각, 그 뒤로는 복구용 조합 조각이 끝없이 나옵니다. 폰이 완료라고 할 때까지 틀어두세요.</span>';
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function readFile(file) {
+    return new Promise(function (res, rej) {
+      var r = new FileReader();
+      r.onload = function () { res(new Uint8Array(r.result)); };
+      r.onerror = function () { rej(r.error); };
+      r.readAsArrayBuffer(file);
+    });
+  }
+
+  function loadFile(file) {
+    stop();
+    state.file = file;
+    $('info').textContent = '읽는 중...';
+    readFile(file).then(function (raw) {
+      var gz = typeof CompressionStream !== 'undefined' ? QM.gzip(raw) : Promise.resolve(raw);
+      return gz.then(function (z) {
+        var useZ = z !== raw && z.length < raw.length * 0.95;
+        var payload = useZ ? z : raw;
+        state.meta = { n: file.name, s: raw.length, c: QM.crc32(raw), z: useZ ? 1 : 0, t: file.type || '' };
+        state.payloadLen = payload.length;
+        state.blob = QM.buildBlob(state.meta, payload);
+        rebuild();
+        play();
+      });
+    }).catch(function (e) {
+      $('info').textContent = '오류: ' + e.message;
+    });
+  }
+
+  function rebuild() {
+    if (!state.blob) return;
+    var fileId = (Math.random() * 0xffffffff) >>> 0;
+    state.enc = new QM.Encoder(state.blob, +$('chunk').value, fileId);
+    state.seed = 0;
+    $('play').disabled = false;
+    $('restart').disabled = false;
+    $('placeholder').style.display = 'none';
+    canvas.style.display = 'block';
+    updateInfo();
+    draw();
+  }
+
+  function draw() {
+    var enc = state.enc;
+    var qr = QM.makeQR(qrcode, enc.packet(state.seed), $('ecc').value);
+    var n = qr.getModuleCount(), quiet = 4, total = n + quiet * 2;
+    var main = canvas.parentElement;
+    var avail = Math.min(main.clientWidth, main.clientHeight) - 30;
+    var scale = Math.max(1, Math.floor(avail / total));
+    var size = total * scale;
+    if (canvas.width !== size) { canvas.width = size; canvas.height = size; }
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = '#000';
+    for (var y = 0; y < n; y++) {
+      for (var x = 0; x < n; x++) {
+        if (qr.isDark(y, x)) ctx.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+      }
+    }
+    var K = enc.K;
+    $('frame').textContent = (state.seed < K ? '원본 ' + (state.seed + 1) + '/' + K : '복구 #' + (state.seed - K + 1)) +
+      '  ·  QR v' + ((n - 17) / 4) + '  ·  ' + scale + 'px/모듈';
+  }
+
+  function tick() {
+    state.seed++;
+    draw();
+  }
+  function play() {
+    if (!state.enc) return;
+    stop();
+    state.playing = true;
+    state.timer = setInterval(tick, 1000 / +$('fps').value);
+    $('play').textContent = '일시정지';
+  }
+  function stop() {
+    state.playing = false;
+    if (state.timer) clearInterval(state.timer);
+    state.timer = null;
+    $('play').textContent = '재생';
+  }
+
+  $('drop').onclick = function () { $('file').click(); };
+  $('file').onchange = function () { if (this.files[0]) loadFile(this.files[0]); };
+  ['dragenter', 'dragover'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.add('over'); });
+  });
+  ['dragleave', 'drop'].forEach(function (ev) {
+    document.addEventListener(ev, function (e) { e.preventDefault(); $('drop').classList.remove('over'); });
+  });
+  document.addEventListener('drop', function (e) {
+    if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+  });
+  $('play').onclick = function () { state.playing ? stop() : play(); };
+  $('restart').onclick = function () { state.seed = 0; draw(); };
+  $('fps').oninput = function () { updateInfo(); if (state.playing) play(); };
+  $('chunk').onchange = function () { var p = state.playing; rebuild(); if (p) play(); };
+  $('ecc').onchange = function () { if (state.enc) draw(); };
+  window.addEventListener('resize', function () { if (state.enc) draw(); });
+  document.addEventListener('keydown', function (e) {
+    if (e.code === 'Space' && state.enc) { e.preventDefault(); state.playing ? stop() : play(); }
+  });
+  updateInfo();
+})();
+</script>
+</body>
+</html>
