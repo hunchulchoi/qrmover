@@ -9,6 +9,7 @@ services:
       # inside docker: reach MinIO over the shared network, not the tailscale IP
       S3_ENDPOINT_URL: http://common-minio:9000
       PORT: "8080"
+      TZ: Asia/Seoul
     networks:
       - common-edge
     healthcheck:
