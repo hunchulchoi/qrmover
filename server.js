@@ -4,6 +4,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { PassThrough } = require('stream');
 const Minio = require('minio');
 
 if (fs.existsSync(path.join(__dirname, '.env'))) process.loadEnvFile(path.join(__dirname, '.env'));
@@ -76,13 +77,28 @@ async function handleUpload(req, res, url) {
   const name = url.searchParams.get('name') || 'file';
   const key = objectKey(name);
   const type = req.headers['content-type'] || 'application/octet-stream';
+  const claimed = String(req.headers['x-content-sha256'] || '').toLowerCase();
+  if (claimed && !/^[0-9a-f]{64}$/.test(claimed)) return send(res, 400, { error: 'bad X-Content-SHA256' });
+  // Hash the bytes as they stream to MinIO; the object is removed if they don't match.
+  const hash = crypto.createHash('sha256');
+  const body = new PassThrough();
+  req.on('data', (chunk) => hash.update(chunk));
+  req.pipe(body);
   try {
-    await minio.putObject(BUCKET, key, req, size, {
+    const meta = {
       'Content-Type': type,
       'X-Amz-Meta-Original-Name': encodeURIComponent(name),
-    });
-    console.log(`uploaded ${key} (${size} B)`);
-    send(res, 200, { bucket: BUCKET, key, size });
+    };
+    if (claimed) meta['X-Amz-Meta-Sha256'] = claimed;
+    await minio.putObject(BUCKET, key, body, size, meta);
+    const actual = hash.digest('hex');
+    if (claimed && actual !== claimed) {
+      await minio.removeObject(BUCKET, key).catch(() => {});
+      console.warn(`sha256 mismatch for ${key}: claimed ${claimed} actual ${actual}`);
+      return send(res, 422, { error: 'sha256 mismatch: upload corrupted, object removed' });
+    }
+    console.log(`uploaded ${key} (${size} B, sha256 ${actual})`);
+    send(res, 200, { bucket: BUCKET, key, size, sha256: claimed ? actual : undefined });
   } catch (e) {
     console.error('upload failed', e);
     send(res, 502, { error: 'storage upload failed: ' + e.message });

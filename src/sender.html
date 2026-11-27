@@ -26,6 +26,7 @@
   #qr { image-rendering: pixelated; image-rendering: crisp-edges; display: none; }
   #placeholder { color: #999; font-size: 15px; text-align: center; line-height: 1.8; }
   #frame { position: absolute; bottom: 10px; right: 14px; font: 12px monospace; color: #888; }
+  .hash { font: 11px/1.4 ui-monospace, Consolas, monospace; color: #555; }
   .hint { font-size: 12px; color: #777; margin-top: 4px; line-height: 1.5; }
 </style>
 </head>
@@ -98,6 +99,7 @@
     $('info').innerHTML =
       '파일: <b>' + escapeHtml(m.n) + '</b><br>' +
       '원본: ' + fmtBytes(m.s) + (m.z ? ' → 압축 ' + fmtBytes(state.payloadLen) : ' (압축 효과 없음, 원본 전송)') + '<br>' +
+      'SHA-256: <span class="hash">' + m.h + '</span><br>' +
       'QR 장수: <b>' + K + '</b>장 (조각) / ID ' + state.enc.fileId.toString(16) + '<br>' +
       '예상 시간: 최소 ' + fmtTime(K / fps) + ', 보통 ' + fmtTime(K * 1.4 / fps) + '<br>' +
       '<span class="hint">처음 ' + K + '장은 원본 조각, 그 뒤로는 복구용 조합 조각이 끝없이 나옵니다. 폰이 완료라고 할 때까지 틀어두세요.</span>';
@@ -123,10 +125,11 @@
     $('info').textContent = '읽는 중...';
     readFile(file).then(function (raw) {
       var gz = typeof CompressionStream !== 'undefined' ? QM.gzip(raw) : Promise.resolve(raw);
-      return gz.then(function (z) {
+      return Promise.all([gz, QM.sha256(raw)]).then(function (res) {
+        var z = res[0];
         var useZ = z !== raw && z.length < raw.length * 0.95;
         var payload = useZ ? z : raw;
-        state.meta = { n: file.name, s: raw.length, c: QM.crc32(raw), z: useZ ? 1 : 0, t: file.type || '' };
+        state.meta = { n: file.name, s: raw.length, h: res[1], z: useZ ? 1 : 0, t: file.type || '' };
         state.payloadLen = payload.length;
         state.blob = QM.buildBlob(state.meta, payload);
         rebuild();

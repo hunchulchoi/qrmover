@@ -22,7 +22,8 @@ npm install && npm start
 ```
 
 - `GET /` 수신 페이지, `GET /sender.html` 송신 페이지
-- `PUT /api/upload?name=<파일명>` (헤더 `X-Upload-Token`) → `<bucket>/[UPLOAD_PREFIX/]YYYY-MM-DD/HHmmss-rand-<파일명>`
+- `PUT /api/upload?name=<파일명>` (헤더 `X-Upload-Token`, `X-Content-SHA256`) → `<bucket>/[UPLOAD_PREFIX/]YYYY-MM-DD/HHmmss-rand-<파일명>`
+- 서버가 스트리밍 중 SHA-256 재계산 → 불일치면 객체 삭제 후 422. 일치하면 객체 메타데이터 `sha256` 에 저장
 - 폰은 처음 한 번 토큰 입력 → 기기에 저장. 틀리면 다시 물어봄
 - HTTPS 는 앞단(Cloudflare Tunnel, 리버스 프록시)에서 처리. `docker build -t qrmover .`
 - **`UPLOAD_TOKEN` 을 비우면 누구나 업로드 가능** — 공개 배포 시 반드시 설정
@@ -50,7 +51,9 @@ npm install && npm start
 - 수신은 GF(2) 가우스 소거 → 놓친 프레임과 무관하게 약 K~K+2 장만 받으면 복원
   (도중 합류해 원본 블록을 전부 놓쳐도 동일)
 - 패킷 = 16B 헤더(fileId, 길이, seed) + 블록 → base45 → QR 영숫자 모드 (바이트 모드 대비 오버헤드 3%, 모든 스캐너에서 손실 없음)
-- 수신: Android Chrome 은 네이티브 `BarcodeDetector`, 그 외(iOS) jsQR. 완료 후 CRC32 검증
+- 수신: Android Chrome 은 네이티브 `BarcodeDetector`, 그 외(iOS) jsQR
+- 무결성: 송신이 원본 SHA-256 을 메타에 포함 → 수신이 복원 후 비교, 화면에 해시 표시
+  (Windows 에서 `certutil -hashfile <파일> SHA256` 로 대조 가능)
 
 ## 개발
 

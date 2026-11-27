@@ -11,6 +11,12 @@ for (let n = 0; n < 50; n++) {
 }
 assert.strictEqual(QM.b45encode(Buffer.from('AB')), 'BB8'); // RFC 9285 example
 assert.strictEqual(QM.crc32(Buffer.from('123456789')), 0xcbf43926);
+// SHA-256: pure-JS fallback vs node crypto, across padding boundaries
+for (const n of [0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 1000, 100000, 1 << 20]) {
+  const b = crypto.randomBytes(n);
+  assert.strictEqual(QM.sha256js(b), crypto.createHash('sha256').update(b).digest('hex'), 'sha256 n=' + n);
+}
+assert.strictEqual(QM.sha256js(Buffer.from('abc')), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 
 // fountain with loss
 function run(size, chunk, loss) {
