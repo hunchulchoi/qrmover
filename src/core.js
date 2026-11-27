@@ -12,7 +12,8 @@
   'use strict';
 
   var MAGIC = 0x51;
-  var VERSION = 1;
+  // v2: random linear coding + SHA-256 meta. Bump whenever packet meaning changes.
+  var VERSION = 2;
   var HEADER = 16;
 
   // ---------- base45 (RFC 9285) ----------
@@ -258,7 +259,8 @@
   // ---------- packet parsing ----------
   function parsePacket(text) {
     var pkt = b45decode(text);
-    if (pkt.length < HEADER || pkt[0] !== MAGIC || pkt[1] !== VERSION) return null;
+    if (pkt.length < HEADER || pkt[0] !== MAGIC) return null;
+    if (pkt[1] !== VERSION) return { badVersion: pkt[1] };
     var dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
     var cs = dv.getUint16(10);
     if (pkt.length !== HEADER + cs) return null;
@@ -374,7 +376,7 @@
     b45encode: b45encode, b45decode: b45decode, crc32: crc32, sha256: sha256, sha256js: sha256js,
     packetIndices: packetIndices, buildBlob: buildBlob, parseBlob: parseBlob,
     Encoder: Encoder, Decoder: Decoder, parsePacket: parsePacket,
-    gzip: gzip, gunzip: gunzip, HEADER: HEADER
+    gzip: gzip, gunzip: gunzip, HEADER: HEADER, VERSION: VERSION
   };
   root.QM = QM;
   if (typeof module !== 'undefined' && module.exports) module.exports = QM;

@@ -23,6 +23,8 @@
   .row button { flex: 1; }
   #info { margin-top: 16px; font-size: 13px; line-height: 1.7; color: #333; word-break: break-all; }
   #info b { color: #000; }
+  #live { margin-top: 12px; font-size: 13px; line-height: 1.7; color: #333; }
+  #live b { color: #000; }
   #qr { image-rendering: pixelated; image-rendering: crisp-edges; display: none; }
   #placeholder { color: #999; font-size: 15px; text-align: center; line-height: 1.8; }
   #frame { position: absolute; bottom: 10px; right: 14px; font: 12px monospace; color: #888; }
@@ -61,6 +63,8 @@
     <button id="restart" class="secondary" disabled>처음부터</button>
   </div>
   <div id="info"></div>
+  <div id="live"></div>
+  <div class="hint" id="ver" style="margin-top:20px"></div>
 </aside>
 <main>
   <div id="placeholder">파일을 선택하면 여기에 QR이 재생됩니다.<br>폰에서 수신 페이지를 열고 화면을 비추세요.</div>
@@ -2383,7 +2387,8 @@ var qrcode = function() {
   'use strict';
 
   var MAGIC = 0x51;
-  var VERSION = 1;
+  // v2: random linear coding + SHA-256 meta. Bump whenever packet meaning changes.
+  var VERSION = 2;
   var HEADER = 16;
 
   // ---------- base45 (RFC 9285) ----------
@@ -2629,7 +2634,8 @@ var qrcode = function() {
   // ---------- packet parsing ----------
   function parsePacket(text) {
     var pkt = b45decode(text);
-    if (pkt.length < HEADER || pkt[0] !== MAGIC || pkt[1] !== VERSION) return null;
+    if (pkt.length < HEADER || pkt[0] !== MAGIC) return null;
+    if (pkt[1] !== VERSION) return { badVersion: pkt[1] };
     var dv = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
     var cs = dv.getUint16(10);
     if (pkt.length !== HEADER + cs) return null;
@@ -2745,7 +2751,7 @@ var qrcode = function() {
     b45encode: b45encode, b45decode: b45decode, crc32: crc32, sha256: sha256, sha256js: sha256js,
     packetIndices: packetIndices, buildBlob: buildBlob, parseBlob: parseBlob,
     Encoder: Encoder, Decoder: Decoder, parsePacket: parsePacket,
-    gzip: gzip, gunzip: gunzip, HEADER: HEADER
+    gzip: gzip, gunzip: gunzip, HEADER: HEADER, VERSION: VERSION
   };
   root.QM = QM;
   if (typeof module !== 'undefined' && module.exports) module.exports = QM;
@@ -2757,7 +2763,30 @@ var qrcode = function() {
   'use strict';
   var $ = function (id) { return document.getElementById(id); };
   var canvas = $('qr'), ctx = canvas.getContext('2d');
-  var state = { file: null, blob: null, enc: null, seed: 0, playing: false, timer: null, meta: null };
+  var state = { file: null, blob: null, enc: null, seed: 0, playing: false, timer: null, meta: null,
+    sent: 0, playAcc: 0, playStart: 0 };
+
+  function playSec() {
+    return (state.playAcc + (state.playing ? Date.now() - state.playStart : 0)) / 1000;
+  }
+  function resetStats() { state.sent = 0; state.playAcc = 0; state.playStart = Date.now(); }
+  function fmtDur(sec) {
+    if (sec < 60) return sec.toFixed(1) + '초';
+    var m = Math.floor(sec / 60), s = Math.round(sec % 60);
+    return m + '분 ' + (s < 10 ? '0' : '') + s + '초';
+  }
+  function updateLive() {
+    if (!state.enc) { $('live').innerHTML = ''; return; }
+    var sec = playSec(), K = state.enc.K, cs = state.enc.chunkSize;
+    var bytes = state.sent * cs;
+    var pass = Math.min(1, state.sent / K);
+    $('live').innerHTML =
+      '재생 시간 <b>' + fmtDur(sec) + '</b> · 보낸 QR <b>' + state.sent + '</b>장<br>' +
+      '송신 속도 <b>' + (sec > 0 ? fmtBytes(Math.round(bytes / sec)) + '/s' : '-') + '</b> (' +
+      (sec > 0 ? (state.sent / sec).toFixed(1) : '0') + '장/초)<br>' +
+      (pass < 1 ? '원본 1회 송출까지 약 ' + fmtDur((K - state.sent) / +$('fps').value) : '원본 1회 송출 완료 · 폰이 완료될 때까지 계속 재생');
+  }
+  setInterval(updateLive, 500);
 
   function fmtBytes(n) {
     if (n < 1024) return n + ' B';
@@ -2779,7 +2808,7 @@ var qrcode = function() {
       '원본: ' + fmtBytes(m.s) + (m.z ? ' → 압축 ' + fmtBytes(state.payloadLen) : ' (압축 효과 없음, 원본 전송)') + '<br>' +
       'SHA-256: <span class="hash">' + m.h + '</span><br>' +
       'QR 장수: <b>' + K + '</b>장 (조각) / ID ' + state.enc.fileId.toString(16) + '<br>' +
-      '예상 시간: 최소 ' + fmtTime(K / fps) + ', 보통 ' + fmtTime(K * 1.4 / fps) + '<br>' +
+      '예상 시간: 최소 ' + fmtTime(K / fps) + ', 보통 ' + fmtTime(K * 1.1 / fps) + '<br>' +
       '<span class="hint">처음 ' + K + '장은 원본 조각, 그 뒤로는 복구용 조합 조각이 끝없이 나옵니다. 폰이 완료라고 할 때까지 틀어두세요.</span>';
   }
   function escapeHtml(s) {
@@ -2823,6 +2852,8 @@ var qrcode = function() {
     var fileId = (Math.random() * 0xffffffff) >>> 0;
     state.enc = new QM.Encoder(state.blob, +$('chunk').value, fileId);
     state.seed = 0;
+    resetStats();
+    state.sent = 1;
     $('play').disabled = false;
     $('restart').disabled = false;
     $('placeholder').style.display = 'none';
@@ -2855,16 +2886,19 @@ var qrcode = function() {
 
   function tick() {
     state.seed++;
+    state.sent++;
     draw();
   }
   function play() {
     if (!state.enc) return;
     stop();
     state.playing = true;
+    state.playStart = Date.now();
     state.timer = setInterval(tick, 1000 / +$('fps').value);
     $('play').textContent = '일시정지';
   }
   function stop() {
+    if (state.playing) state.playAcc += Date.now() - state.playStart;
     state.playing = false;
     if (state.timer) clearInterval(state.timer);
     state.timer = null;
@@ -2883,7 +2917,11 @@ var qrcode = function() {
     if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
   });
   $('play').onclick = function () { state.playing ? stop() : play(); };
-  $('restart').onclick = function () { state.seed = 0; draw(); };
+  $('restart').onclick = function () {
+    var p = state.playing;
+    stop(); state.seed = 0; resetStats(); state.sent = 1; draw();
+    if (p) play();
+  };
   $('fps').oninput = function () { updateInfo(); if (state.playing) play(); };
   $('chunk').onchange = function () { var p = state.playing; rebuild(); if (p) play(); };
   $('ecc').onchange = function () { if (state.enc) draw(); };
@@ -2891,6 +2929,7 @@ var qrcode = function() {
   document.addEventListener('keydown', function (e) {
     if (e.code === 'Space' && state.enc) { e.preventDefault(); state.playing ? stop() : play(); }
   });
+  $('ver').textContent = '프로토콜 v' + QM.VERSION + ' — 수신 페이지와 버전이 같아야 합니다.';
   updateInfo();
 })();
 </script>

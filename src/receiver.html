@@ -26,6 +26,8 @@
   .btns button, .btns a { flex: 1; font-size: 16px; padding: 12px; border-radius: 8px; border: 0; background: #22c55e; color: #052e16; text-align: center; text-decoration: none; font-weight: 600; }
   .btns .secondary { background: #374151; color: #f9fafb; }
   .err { color: #fca5a5; }
+  #warn { font-size: 14px; margin-top: 8px; line-height: 1.5; }
+  #ver { font-size: 11px; color: #6b7280; margin-top: 8px; }
   #dhash { font: 11px/1.4 ui-monospace, Menlo, monospace; color: #9ca3af; word-break: break-all; margin: -4px 0 10px; user-select: all; }
   #up { font-size: 14px; margin-bottom: 10px; color: #d1d5db; word-break: break-all; }
   #up.ok { color: #86efac; }
@@ -41,6 +43,7 @@
 <div id="panel">
   <div id="bar"><div id="fill"></div></div>
   <div id="stats">PC에서 송신 페이지를 열고 QR을 네모 안에 맞추세요.</div>
+  <div id="warn" class="err" hidden></div>
   <div id="done">
     <div class="name" id="dname"></div>
     <div id="dhash"></div>
@@ -52,6 +55,7 @@
       <button id="again" class="secondary">다음 파일</button>
     </div>
   </div>
+  <div id="ver"></div>
 </div>
 
 <script>
@@ -68,7 +72,7 @@
   var work = document.createElement('canvas');
   var wctx = work.getContext('2d', { willReadFrequently: true });
   var detector = null;
-  var st = { dec: null, scans: 0, hits: 0, t0: 0, finished: false, running: false, lastHit: 0, fileUrl: null, file: null };
+  var st = { fails: 0, failId: null, dec: null, scans: 0, hits: 0, t0: 0, finished: false, running: false, lastHit: 0, fileUrl: null, file: null };
   var server = null; // set when served by server.js with MinIO upload enabled
 
   fetch('api/config', { cache: 'no-store' }).then(function (r) {
@@ -93,6 +97,7 @@
       localStorage.setItem('qrmover.token', token);
     }
     setUp('MinIO에 저장 중...');
+    var t0 = Date.now();
     fetch('api/upload?name=' + encodeURIComponent(file.name), {
       method: 'PUT',
       headers: { 'Content-Type': file.type || 'application/octet-stream', 'X-Upload-Token': token,
@@ -102,7 +107,9 @@
       return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, j: j }; });
     }).then(function (res) {
       if (res.status === 200) {
-        return setUp('MinIO 저장됨: ' + res.j.bucket + '/' + res.j.key + (res.j.sha256 ? ' (서버 SHA-256 일치)' : ''), true);
+        var us = (Date.now() - t0) / 1000;
+        return setUp('MinIO 저장됨: ' + res.j.bucket + '/' + res.j.key + ' · ' + fmtDur(us) + ', ' + fmtRate(file.size, us) +
+          (res.j.sha256 ? ' · 서버 SHA-256 일치' : ''), true);
       }
       if (res.status === 401) localStorage.removeItem('qrmover.token');
       setUp('MinIO 저장 실패: ' + (res.j.error || res.status));
@@ -117,6 +124,13 @@
     if (n < 1024) return n + ' B';
     if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
     return (n / 1048576).toFixed(2) + ' MB';
+  }
+  function fmtRate(bytes, sec) { return sec > 0 ? fmtBytes(Math.round(bytes / sec)) + '/s' : '-'; }
+  function fmtDur(sec) {
+    if (!isFinite(sec)) return '계산 중';
+    if (sec < 60) return sec.toFixed(1) + '초';
+    var m = Math.floor(sec / 60), s = Math.round(sec % 60);
+    return m + '분 ' + (s < 10 ? '0' : '') + s + '초';
   }
 
   function setStats(html, isErr) {
@@ -203,6 +217,12 @@
     try { pkt = QM.parsePacket(text); } catch (e) { return; }
     if (!pkt) return;
     st.lastHit = Date.now();
+    if (pkt.badVersion) {
+      warn('송신 페이지 버전(v' + pkt.badVersion + ')이 수신 페이지(v' + QM.VERSION + ')와 다릅니다. ' +
+        'PC에서 최신 송신 페이지를 여세요' + (server ? ': ' + location.origin + '/sender.html' : '.'));
+      return;
+    }
+    if (st.fails && st.failId !== pkt.fileId) warn('');
     if (!st.dec || st.dec.fileId !== pkt.fileId || st.dec.chunkSize !== pkt.chunkSize) {
       st.dec = new QM.Decoder(pkt.fileId, pkt.blobLen, pkt.chunkSize);
       st.t0 = Date.now();
@@ -218,12 +238,18 @@
     $('fill').style.width = pct.toFixed(1) + '%';
     var sec = (Date.now() - st.t0) / 1000;
     var rate = sec > 0 ? d.received / sec : 0;
+    var got = Math.min(d.blobLen, d.known * d.chunkSize);
+    var eta = sec >= 1 && d.known >= 2 ? (d.K - d.known) * sec / d.known : Infinity; // too early to estimate
     setStats(
-      '복원 <b>' + d.known + '</b> / ' + d.K + ' 조각 (' + pct.toFixed(0) + '%)<br>' +
-      '받은 QR ' + d.received + '장 · ' + rate.toFixed(1) + '장/초 · ' + fmtBytes(d.blobLen) + ' · ' +
+      '복원 <b>' + d.known + '</b> / ' + d.K + ' 조각 (' + pct.toFixed(0) + '%) · ' + fmtBytes(got) + ' / ' + fmtBytes(d.blobLen) + '<br>' +
+      '경과 <b>' + fmtDur(sec) + '</b> · 남은 시간 약 ' + fmtDur(eta) + '<br>' +
+      '속도 <b>' + fmtRate(got, sec) + '</b> · QR ' + rate.toFixed(1) + '장/초 (' + d.received + '장) · ' +
       (detector ? '네이티브 스캐너' : 'jsQR')
     );
   }
+
+  // Keep elapsed/ETA ticking even when no new frame arrives.
+  setInterval(function () { if (st.dec && st.running && !st.finished) render(); }, 500);
 
   function finish() {
     st.finished = true;
@@ -235,11 +261,8 @@
     var p = meta.z ? QM.gunzip(parsed.payload) : Promise.resolve(parsed.payload);
     p.then(function (raw) {
       if (raw.length !== meta.s) return fail('크기 불일치 (' + raw.length + ' != ' + meta.s + ')');
-      // SHA-256 (meta.h); meta.c = CRC32 from older sender builds
-      var check = meta.h ? QM.sha256(raw).then(function (h) { return h === meta.h ? h : null; })
-        : Promise.resolve(QM.crc32(raw) === meta.c ? '' : null);
-      return check.then(function (hash) {
-        if (hash === null) return fail((meta.h ? 'SHA-256' : 'CRC') + ' 불일치 - 파일 손상');
+      return QM.sha256(raw).then(function (hash) {
+        if (hash !== meta.h) return fail('SHA-256 불일치 - 파일 손상');
         done(raw, meta, hash);
       });
     }).catch(function (e) { fail('압축 해제 실패: ' + e.message); });
@@ -252,12 +275,17 @@
     st.file = file;
     if (st.fileUrl) URL.revokeObjectURL(st.fileUrl);
     st.fileUrl = URL.createObjectURL(file);
-    var sec = ((Date.now() - st.t0) / 1000).toFixed(1);
+    var sec = (Date.now() - st.t0) / 1000;
+    var sent = st.dec.blobLen;
     $('fill').style.width = '100%';
-    setStats('완료 · ' + fmtBytes(raw.length) + ' · ' + sec + '초 · QR ' + st.dec.received + '장 수신 · ' +
-      (hash ? 'SHA-256 확인됨' : 'CRC 확인됨'));
+    setStats('<b>완료</b> · ' + fmtBytes(raw.length) + ' · 소요 <b>' + fmtDur(sec) + '</b> · SHA-256 확인됨<br>' +
+      '평균 속도 <b>' + fmtRate(raw.length, sec) + '</b> (원본 기준)' +
+      (meta.z ? ' · 실제 전송 ' + fmtBytes(sent) + ', ' + fmtRate(sent, sec) + ' (압축)' : '') + '<br>' +
+      'QR ' + st.dec.received + '장 수신 (최소 ' + st.dec.K + '장)');
+    warn('');
+    st.fails = 0;
     $('dname').textContent = meta.n;
-    $('dhash').textContent = hash ? 'SHA-256 ' + hash : '';
+    $('dhash').textContent = 'SHA-256 ' + hash;
     st.hash = hash;
     $('dl').href = st.fileUrl;
     $('dl').download = meta.n;
@@ -267,8 +295,19 @@
     upload(file);
   }
 
+  function warn(msg) {
+    $('warn').hidden = !msg;
+    $('warn').textContent = msg;
+  }
+
   function fail(msg) {
-    setStats(msg + ' — 다시 스캔합니다.', true);
+    // Same file failing again means retrying won't help; say so instead of looping silently.
+    var id = st.dec && st.dec.fileId;
+    st.fails = st.failId === id ? st.fails + 1 : 1;
+    st.failId = id;
+    warn(msg + ' (' + st.fails + '회) — ' + (st.fails >= 2
+      ? '같은 파일이 반복해서 실패합니다. 송신 페이지를 새로고침해 최신 버전으로 다시 보내세요.'
+      : '다시 받는 중...'));
     st.dec = null;
     st.finished = false;
     st.running = true;
@@ -281,6 +320,7 @@
     video.srcObject = null;
   }
 
+  $('ver').textContent = '프로토콜 v' + QM.VERSION;
   $('start').onclick = start;
   $('share').onclick = function () {
     navigator.share({ files: [st.file], title: st.file.name }).catch(function () {});

@@ -78,4 +78,12 @@ for (const chunk of [300, 600, 800, 1000, 1200, 1500, 2000]) {
   assert.strictEqual(p.seed, enc.K + 3);
   console.log(`chunk=${chunk} -> QR version ${r.version}, ${text.length} chars, jsQR ok`);
 }
+// version mismatch is reported, not silently mixed
+{
+  const enc = new QM.Encoder(QM.buildBlob({ n: 'v' }, Buffer.from('x')), 300, 1);
+  const raw = QM.b45decode(enc.packet(0));
+  raw[1] = 1;
+  assert.deepStrictEqual(QM.parsePacket(QM.b45encode(raw)), { badVersion: 1 });
+  assert.strictEqual(QM.parsePacket(enc.packet(0)).seed, 0);
+}
 console.log('ALL OK');
