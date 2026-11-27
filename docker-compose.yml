@@ -1,0 +1,23 @@
+services:
+  qrmover:
+    build: .
+    image: qrmover:latest
+    container_name: qrmover
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # inside docker: reach MinIO over the shared network, not the tailscale IP
+      S3_ENDPOINT_URL: http://common-minio:9000
+      PORT: "8080"
+    networks:
+      - common-edge
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    # no published ports: nginx-proxy-manager reaches it as qrmover:8080 on common-edge
+
+networks:
+  common-edge:
+    external: true
